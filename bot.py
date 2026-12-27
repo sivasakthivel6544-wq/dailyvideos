@@ -212,7 +212,7 @@ async def handle_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
     await context.bot.send_photo(
-        chat_id=ADMIN_GROUP_ID,
+        chat_id=ADMIN_ID,
         photo=photo,
         caption=caption,
         reply_markup=reply_markup,
