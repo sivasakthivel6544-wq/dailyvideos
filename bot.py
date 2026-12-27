@@ -39,7 +39,6 @@ PLAN_AMOUNT = os.getenv("PLAN_AMOUNT", "199")
 WELCOME_IMAGE_URL = os.getenv("WELCOME_IMAGE_URL", "")
 REMINDER_IMAGE_URL = os.getenv("REMINDER_IMAGE_URL", "")
 
-# Target ~25 messages/sec across broadcasts
 BROADCAST_SLEEP_SECONDS = 0.04
 
 if not BOT_TOKEN:
@@ -101,7 +100,10 @@ def approve_user_db(user_id: int) -> datetime:
 
     users_col.update_one(
         {"user_id": user_id},
-        {"$set": {"status": "active", "expiry_date": new_expiry, "reminded": False}},
+        {
+            "$set": {"status": "active", "expiry_date": new_expiry, "reminded": False},
+            "$inc": {"total_payments": 1},  # ஒவ்வொரு அப்ரூவலுக்கும் கவுண்டர் கூடும்
+        },
         upsert=True,
     )
     return new_expiry
@@ -155,6 +157,63 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await update.message.reply_text(caption, reply_markup=reply_markup, parse_mode="HTML")
 
+async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        await update.message.reply_text("⛔ Admins only.")
+        return
+
+    if users_col is None:
+        await update.message.reply_text("❌ Database is not connected.")
+        return
+
+    now = utc_now()
+
+    # 1. பாட் ஸ்டார்ட் செய்த மொத்த யூசர்கள்
+    total_users = users_col.count_documents({})
+
+    # 2. தற்போது ஆக்டிவாக இருப்பவர்கள்
+    active_users = users_col.count_documents({"status": "active", "expiry_date": {"$gt": now}})
+
+    # 3. எக்ஸ்பயரி ஆகி அடுத்த மாதம் கட்டாதவர்கள்
+    expired_users = users_col.count_documents({
+        "$or": [
+            {"status": "expired"},
+            {"status": "active", "expiry_date": {"$lte": now}},
+        ]
+    })
+
+    # 4. மொத்த வருமானம் (PLAN_AMOUNT * மொத்த பேமெண்ட் எண்ணிக்கை)
+    pipeline = [
+        {"$group": {"_id": None, "total_payments": {"$sum": {"$ifNull": ["$total_payments", 0]}}}}
+    ]
+    agg_result = list(users_col.aggregate(pipeline))
+    tracked_payments = agg_result[0]["total_payments"] if agg_result else 0
+
+    # பழைய யூசர்களுக்கு total_payments இல்லையென்றால் அவர்களையும் கணக்கில் எடுத்துக்கொள்ள
+    legacy_paid_users = users_col.count_documents({
+        "status": {"$in": ["active", "expired"]},
+        "total_payments": {"$exists": False},
+    })
+    total_payments_count = tracked_payments + legacy_paid_users
+
+    try:
+        plan_price = int(float(PLAN_AMOUNT))
+    except ValueError:
+        plan_price = 199
+
+    total_revenue = total_payments_count * plan_price
+
+    stats_msg = (
+        "📊 <b>Bot Statistics</b>\n\n"
+        f"👥 <b>Total Started Users:</b> {total_users}\n"
+        f"✅ <b>Active Subscribers:</b> {active_users}\n"
+        f"⏳ <b>Expired (Not Renewed):</b> {expired_users}\n"
+        f"🧾 <b>Total Payments Approved:</b> {total_payments_count}\n"
+        f"💰 <b>Total Revenue:</b> ₹{total_revenue:,}"
+    )
+
+    await update.message.reply_text(stats_msg, parse_mode="HTML")
+
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
@@ -170,13 +229,16 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         await query.message.reply_photo(photo=qr_img, caption=caption, parse_mode="HTML")
 
-    elif data.startswith(("approve_", "reject_")):
+    elif data.startswith(("approve_", "fake_", "old_")):
         if query.from_user.id != ADMIN_ID:
             await query.answer("Admins only.", show_alert=True)
             return
 
         action, raw_id = data.split("_", 1)
         target_user_id = int(raw_id)
+
+        contact_button = [[InlineKeyboardButton("👤 Contact Admin", url=f"https://t.me/{ADMIN_USERNAME}")]]
+        reply_markup = InlineKeyboardMarkup(contact_button)
 
         if action == "approve":
             new_expiry = approve_user_db(target_user_id)
@@ -189,11 +251,17 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"🎉 <b>Payment Approved!</b>\nYour subscription is active until "
                 f"<b>{expiry_str}</b>.\nYou will now receive daily videos automatically!"
             )
-        else:
-            new_caption = f"❌ <b>REJECTED</b>\nUser ID: <code>{target_user_id}</code>"
+        elif action == "fake":
+            new_caption = f"❌ <b>REJECTED (Fake/Edited)</b>\nUser ID: <code>{target_user_id}</code>"
             user_msg = (
-                " be verified. "
-                "Please contact Admin or try again."
+                "❌ <b>This appears to be a fake or edited screenshot.</b>\n"
+                "Please send a valid payment screenshot to activate your subscription."
+            )
+        elif action == "old":
+            new_caption = f"❌ <b>REJECTED (Old)</b>\nUser ID: <code>{target_user_id}</code>"
+            user_msg = (
+                "❌ <b>This screenshot is old or already used.</b>\n"
+                "Please provide a new payment screenshot."
             )
 
         try:
@@ -202,7 +270,15 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             logger.warning(f"Could not edit approval caption: {e}")
 
         try:
-            await context.bot.send_message(chat_id=target_user_id, text=user_msg, parse_mode="HTML")
+            if action == "approve":
+                await context.bot.send_message(chat_id=target_user_id, text=user_msg, parse_mode="HTML")
+            else:
+                await context.bot.send_message(
+                    chat_id=target_user_id,
+                    text=user_msg,
+                    reply_markup=reply_markup,
+                    parse_mode="HTML",
+                )
         except Exception as e:
             logger.error(f"Could not notify user {target_user_id}: {e}")
 
@@ -219,8 +295,11 @@ async def handle_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE):
     keyboard = [
         [
             InlineKeyboardButton("✅ Approve", callback_data=f"approve_{user.id}"),
-            InlineKeyboardButton("❌ Reject", callback_data=f"reject_{user.id}"),
-        ]
+        ],
+        [
+            InlineKeyboardButton("❌ Fake/Edited", callback_data=f"fake_{user.id}"),
+            InlineKeyboardButton("❌ Old Screenshot", callback_data=f"old_{user.id}"),
+        ],
     ]
     caption = (
         f"🧾 <b>New Payment Screenshot</b>\n"
@@ -249,7 +328,6 @@ async def forward_admin_posts(update: Update, context: ContextTypes.DEFAULT_TYPE
     if not active_users:
         return
 
-    # Broadcast via native server-side copy to bypass download limits
     for user in active_users:
         uid = user["user_id"]
         try:
@@ -298,66 +376,4 @@ async def check_expirations(application: Application):
             if REMINDER_IMAGE_URL:
                 await application.bot.send_photo(
                     chat_id=user_id,
-                    photo=REMINDER_IMAGE_URL,
-                    caption=caption,
-                    reply_markup=reply_markup,
-                    parse_mode="HTML",
-                )
-            else:
-                await application.bot.send_message(
-                    chat_id=user_id,
-                    text=caption,
-                    reply_markup=reply_markup,
-                    parse_mode="HTML",
-                )
-            users_col.update_one({"user_id": user_id}, {"$set": {"reminded": True}})
-            await asyncio.sleep(BROADCAST_SLEEP_SECONDS)
-        except Exception as e:
-            logger.error(f"Reminder failed for {user_id}: {e}")
-
-# --- Main Async Function ---
-async def main():
-    Thread(target=run_flask, daemon=True).start()
-
-    application = Application.builder().token(BOT_TOKEN).build()
-
-    application.add_handler(CommandHandler("start", start))
-    application.add_handler(CallbackQueryHandler(button_handler))
-    application.add_handler(
-        MessageHandler(filters.PHOTO & filters.ChatType.PRIVATE, handle_screenshot)
-    )
-
-    admin_filter = (
-        filters.Chat(chat_id=ADMIN_GROUP_ID) if ADMIN_GROUP_ID else filters.Chat(chat_id=ADMIN_ID)
-    )
-    application.add_handler(
-        MessageHandler(
-            (filters.VIDEO | filters.PHOTO | filters.TEXT | filters.Document.ALL) & admin_filter,
-            forward_admin_posts,
-        )
-    )
-
-    scheduler = AsyncIOScheduler(timezone="UTC")
-    scheduler.add_job(check_expirations, "interval", hours=12, args=[application])
-    scheduler.start()
-
-    await application.initialize()
-    await application.start()
-    await application.updater.start_polling(
-        allowed_updates=Update.ALL_TYPES,
-        drop_pending_updates=True,
-    )
-
-    logger.info("Bot is live and polling...")
-
-    stop_event = asyncio.Event()
-    try:
-        await stop_event.wait()
-    finally:
-        scheduler.shutdown(wait=False)
-        await application.updater.stop()
-        await application.stop()
-        await application.shutdown()
-
-if __name__ == "__main__":
-    asyncio.run(main())
+                    photo=REMINDER_IMAGE_
