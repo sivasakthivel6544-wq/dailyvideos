@@ -40,6 +40,7 @@ WELCOME_IMAGE_URL = os.getenv("WELCOME_IMAGE_URL", "")
 REMINDER_IMAGE_URL = os.getenv("REMINDER_IMAGE_URL", "")
 
 BROADCAST_SLEEP_SECONDS = 0.04
+AUTO_APPROVE_SECONDS = 600  # 10 நிமிடங்கள் (10 * 60)
 
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN environment variable is required.")
@@ -58,6 +59,9 @@ if MONGO_URI:
         logger.error(f"MongoDB connection error: {e}")
 else:
     logger.error("MONGO_URI is not set!")
+
+# ஆட்டோ-அப்ரூவல் டைமர்களைக் கண்காணிக்க
+pending_timers: dict[int, asyncio.Task] = {}
 
 # --- Flask App for Render Health Check ---
 app = Flask(__name__)
@@ -85,6 +89,14 @@ def generate_upi_qr(amount: str, upi_id: str) -> io.BytesIO:
     bio.seek(0)
     return bio
 
+def build_approval_message(expiry_str: str) -> str:
+    return (
+        f"🎉 <b>Payment Approved!</b>\n"
+        f"Your subscription is active until <b>{expiry_str}</b>.\n"
+        f"You will now receive daily videos automatically in this bot.\n"
+        f"(No extra group, videos received in this bot)"
+    )
+
 def approve_user_db(user_id: int) -> datetime:
     now = utc_now()
     if users_col is None:
@@ -101,8 +113,13 @@ def approve_user_db(user_id: int) -> datetime:
     users_col.update_one(
         {"user_id": user_id},
         {
-            "$set": {"status": "active", "expiry_date": new_expiry, "reminded": False},
-            "$inc": {"total_payments": 1},  # ஒவ்வொரு அப்ரூவலுக்கும் கவுண்டர் கூடும்
+            "$set": {
+                "status": "active",
+                "expiry_date": new_expiry,
+                "reminded": False,
+                "payment_status": "approved",
+            },
+            "$inc": {"total_payments": 1},
         },
         upsert=True,
     )
@@ -116,6 +133,48 @@ async def send_with_retry(coro_factory, max_retries: int = 2):
             if attempt == max_retries:
                 raise
             await asyncio.sleep(float(e.retry_after) + 1.0)
+
+async def auto_approve_task(bot, user_id: int, admin_chat_id: int, admin_msg_id: int):
+    """10 நிமிடத்திற்குள் அட்மின் அப்ரூவ்/ரிஜெக்ட் செய்யவில்லை என்றால் ஆட்டோமேட்டிக்காக அப்ரூவ் செய்யும்."""
+    try:
+        await asyncio.sleep(AUTO_APPROVE_SECONDS)
+
+        # ஏற்கனவே அட்மின் பிராசஸ் செய்துவிட்டாரா எனச் சரிபார்த்தல்
+        if users_col is not None:
+            user = users_col.find_one({"user_id": user_id})
+            if not user or user.get("payment_status") != "pending":
+                return
+
+        new_expiry = approve_user_db(user_id)
+        expiry_str = new_expiry.strftime("%Y-%m-%d")
+
+        # அட்மினுக்கு அனுப்பிய ஸ்கிரீன்ஷாட் கேப்ஷனை அப்டேட் செய்தல்
+        new_caption = (
+            f"🤖 <b>AUTO-APPROVED (10 Min Timeout)</b>\n"
+            f"User ID: <code>{user_id}</code>\n"
+            f"Valid until: <code>{expiry_str}</code>"
+        )
+        try:
+            await bot.edit_message_caption(
+                chat_id=admin_chat_id,
+                message_id=admin_msg_id,
+                caption=new_caption,
+                parse_mode="HTML",
+            )
+        except TelegramError as e:
+            logger.warning(f"Could not edit auto-approved caption for {user_id}: {e}")
+
+        # பயனருக்கு மெசேஜ் அனுப்புதல்
+        user_msg = build_approval_message(expiry_str)
+        try:
+            await bot.send_message(chat_id=user_id, text=user_msg, parse_mode="HTML")
+        except Exception as e:
+            logger.error(f"Could not notify auto-approved user {user_id}: {e}")
+
+    except asyncio.CancelledError:
+        logger.info(f"Auto-approve timer cancelled for user {user_id} (handled by admin).")
+    finally:
+        pending_timers.pop(user_id, None)
 
 # --- Bot Handlers ---
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -168,13 +227,8 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     now = utc_now()
 
-    # 1. பாட் ஸ்டார்ட் செய்த மொத்த யூசர்கள்
     total_users = users_col.count_documents({})
-
-    # 2. தற்போது ஆக்டிவாக இருப்பவர்கள்
     active_users = users_col.count_documents({"status": "active", "expiry_date": {"$gt": now}})
-
-    # 3. எக்ஸ்பயரி ஆகி அடுத்த மாதம் கட்டாதவர்கள்
     expired_users = users_col.count_documents({
         "$or": [
             {"status": "expired"},
@@ -182,14 +236,12 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ]
     })
 
-    # 4. மொத்த வருமானம் (PLAN_AMOUNT * மொத்த பேமெண்ட் எண்ணிக்கை)
     pipeline = [
         {"$group": {"_id": None, "total_payments": {"$sum": {"$ifNull": ["$total_payments", 0]}}}}
     ]
     agg_result = list(users_col.aggregate(pipeline))
     tracked_payments = agg_result[0]["total_payments"] if agg_result else 0
 
-    # பழைய யூசர்களுக்கு total_payments இல்லையென்றால் அவர்களையும் கணக்கில் எடுத்துக்கொள்ள
     legacy_paid_users = users_col.count_documents({
         "status": {"$in": ["active", "expired"]},
         "total_payments": {"$exists": False},
@@ -234,8 +286,18 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.answer("Admins only.", show_alert=True)
             return
 
+        current_caption = query.message.caption or ""
+        if "APPROVED" in current_caption or "REJECTED" in current_caption:
+            await query.answer("Already processed.", show_alert=True)
+            return
+
         action, raw_id = data.split("_", 1)
         target_user_id = int(raw_id)
+
+        # அட்மின் பட்டனை அழுத்தியதால் ஆட்டோ-அப்ரூவல் டைமரை கேன்சல் செய்தல்
+        existing_task = pending_timers.pop(target_user_id, None)
+        if existing_task and not existing_task.done():
+            existing_task.cancel()
 
         contact_button = [[InlineKeyboardButton("👤 Contact Admin", url=f"https://t.me/{ADMIN_USERNAME}")]]
         reply_markup = InlineKeyboardMarkup(contact_button)
@@ -247,7 +309,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             try:
                 await query.edit_message_caption(caption=new_caption, parse_mode="HTML")
             except TelegramError:
-                return  # ஏற்கனவே அழுத்தப்பட்டுவிட்டால் மீண்டும் இயங்காது
+                return
 
             new_expiry = approve_user_db(target_user_id)
             expiry_str = new_expiry.strftime("%Y-%m-%d")
@@ -255,17 +317,26 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"✅ <b>APPROVED</b>\nUser ID: <code>{target_user_id}</code>\n"
                 f"Valid until: <code>{expiry_str}</code>"
             )
-            user_msg = (
-                f"🎉 <b>Payment Approved!</b>\nYour subscription is active until "
-                f"<b>{expiry_str}</b>.\nYou will now receive daily videos automatically!"
-            )
+            user_msg = build_approval_message(expiry_str)
+
         elif action == "fake":
+            if users_col is not None:
+                users_col.update_one(
+                    {"user_id": target_user_id},
+                    {"$set": {"payment_status": "rejected"}},
+                )
             new_caption = f"❌ <b>REJECTED (Fake/Edited)</b>\nUser ID: <code>{target_user_id}</code>"
             user_msg = (
                 "❌ <b>This appears to be a fake or edited screenshot.</b>\n"
                 "Please send a valid payment screenshot to activate your subscription."
             )
+
         elif action == "old":
+            if users_col is not None:
+                users_col.update_one(
+                    {"user_id": target_user_id},
+                    {"$set": {"payment_status": "rejected"}},
+                )
             new_caption = f"❌ <b>REJECTED (Old)</b>\nUser ID: <code>{target_user_id}</code>"
             user_msg = (
                 "❌ <b>This screenshot is old or already used.</b>\n"
@@ -291,7 +362,10 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             logger.error(f"Could not notify user {target_user_id}: {e}")
 
 async def handle_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # அட்மின் குரூப் அல்லது அட்மின் பிரைவேட் மெசேஜைக் குழப்பாமல் தவிர்க்க
     if ADMIN_GROUP_ID and update.effective_chat.id == ADMIN_GROUP_ID:
+        return
+    if not ADMIN_GROUP_ID and update.effective_user.id == ADMIN_ID:
         return
     if not ADMIN_ID:
         logger.error("ADMIN_ID is not configured; cannot forward screenshot.")
@@ -299,6 +373,19 @@ async def handle_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     user = update.effective_user
     photo = update.message.photo[-1].file_id
+
+    # டேட்டாபேஸில் pending எனப் பதிவு செய்தல்
+    if users_col is not None:
+        users_col.update_one(
+            {"user_id": user.id},
+            {"$set": {"payment_status": "pending", "username": user.username}},
+            upsert=True,
+        )
+
+    # முந்தைய டைமர் இருந்தால் கேன்சல் செய்தல்
+    old_task = pending_timers.pop(user.id, None)
+    if old_task and not old_task.done():
+        old_task.cancel()
 
     keyboard = [
         [
@@ -312,18 +399,29 @@ async def handle_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE):
     caption = (
         f"🧾 <b>New Payment Screenshot</b>\n"
         f"User: {html.escape(user.first_name or '')} (@{html.escape(user.username or 'none')})\n"
-        f"User ID: <code>{user.id}</code>"
+        f"User ID: <code>{user.id}</code>\n"
+        f"⏱ <i>Auto-approves in 10 minutes if not processed.</i>"
     )
 
-    await context.bot.send_photo(
+    sent_msg = await context.bot.send_photo(
         chat_id=ADMIN_ID,
         photo=photo,
         caption=caption,
         reply_markup=InlineKeyboardMarkup(keyboard),
         parse_mode="HTML",
     )
+
+    # 10 நிமிட ஆட்டோ-அப்ரூவல் டைமரை பேக்ரவுண்டில் தொடங்குதல்
+    task = asyncio.create_task(
+        auto_approve_task(context.bot, user.id, ADMIN_ID, sent_msg.message_id)
+    )
+    pending_timers[user.id] = task
+
     await update.message.reply_text(
-        "✅ Screenshot received! Please wait while Admin verifies your payment."
+        "⏳ <b>Payment Verification</b>\n\n"
+        "Screenshot received! Payment verification may take a <b>maximum of 10 minutes</b>.\n"
+        "Please wait while your payment is being verified.",
+        parse_mode="HTML",
     )
 
 async def forward_admin_posts(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -337,21 +435,23 @@ async def forward_admin_posts(update: Update, context: ContextTypes.DEFAULT_TYPE
     if not active_users:
         return
 
-    for user in active_users:
-        uid = user["user_id"]
-        try:
-            if message.video:
-                # கேப்ஷன் இல்லாமல் வீடியோவை மட்டும் அனுப்பும்
-                await send_with_retry(
-                    lambda u=uid: context.bot.send_video(
-                        chat_id=u, video=message.video.file_id
+    async def broadcast_job():
+        for user in active_users:
+            uid = user["user_id"]
+            try:
+                if message.video:
+                    await send_with_retry(
+                        lambda u=uid: context.bot.send_video(
+                            chat_id=u, video=message.video.file_id
+                        )
                     )
-                )
-            else:
-                await send_with_retry(lambda u=uid: message.copy(chat_id=u))
-            await asyncio.sleep(BROADCAST_SLEEP_SECONDS)
-        except Exception as e:
-            logger.error(f"Failed to send post to {uid}: {e}")
+                else:
+                    await send_with_retry(lambda u=uid: message.copy(chat_id=u))
+                await asyncio.sleep(BROADCAST_SLEEP_SECONDS)
+            except Exception as e:
+                logger.error(f"Failed to send post to {uid}: {e}")
+
+    asyncio.create_task(broadcast_job())
 
 async def check_expirations(application: Application):
     if users_col is None:
@@ -450,6 +550,8 @@ async def main():
     try:
         await stop_event.wait()
     finally:
+        for task in pending_timers.values():
+            task.cancel()
         scheduler.shutdown(wait=False)
         await application.updater.stop()
         await application.stop()
