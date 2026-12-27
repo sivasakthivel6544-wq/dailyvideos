@@ -376,4 +376,67 @@ async def check_expirations(application: Application):
             if REMINDER_IMAGE_URL:
                 await application.bot.send_photo(
                     chat_id=user_id,
-                    photo=REMINDER_IMAGE_
+                    photo=REMINDER_IMAGE_URL,
+                    caption=caption,
+                    reply_markup=reply_markup,
+                    parse_mode="HTML",
+                )
+            else:
+                await application.bot.send_message(
+                    chat_id=user_id,
+                    text=caption,
+                    reply_markup=reply_markup,
+                    parse_mode="HTML",
+                )
+            users_col.update_one({"user_id": user_id}, {"$set": {"reminded": True}})
+            await asyncio.sleep(BROADCAST_SLEEP_SECONDS)
+        except Exception as e:
+            logger.error(f"Reminder failed for {user_id}: {e}")
+
+# --- Main Async Function ---
+async def main():
+    Thread(target=run_flask, daemon=True).start()
+
+    application = Application.builder().token(BOT_TOKEN).build()
+
+    application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("stats", stats_command))
+    application.add_handler(CallbackQueryHandler(button_handler))
+    application.add_handler(
+        MessageHandler(filters.PHOTO & filters.ChatType.PRIVATE, handle_screenshot)
+    )
+
+    admin_filter = (
+        filters.Chat(chat_id=ADMIN_GROUP_ID) if ADMIN_GROUP_ID else filters.Chat(chat_id=ADMIN_ID)
+    )
+    application.add_handler(
+        MessageHandler(
+            (filters.VIDEO | filters.PHOTO | filters.TEXT | filters.Document.ALL) & admin_filter & ~filters.COMMAND,
+            forward_admin_posts,
+        )
+    )
+
+    scheduler = AsyncIOScheduler(timezone="UTC")
+    scheduler.add_job(check_expirations, "interval", hours=12, args=[application])
+    scheduler.start()
+
+    await application.initialize()
+    await application.start()
+    await application.updater.start_polling(
+        allowed_updates=Update.ALL_TYPES,
+        drop_pending_updates=True,
+    )
+
+    logger.info("Bot is live and polling...")
+
+    stop_event = asyncio.Event()
+    try:
+        await stop_event.wait()
+    finally:
+        scheduler.shutdown(wait=False)
+        await application.updater.stop()
+        await application.stop()
+        await application.shutdown()
+
+if __name__ == "__main__":
+    asyncio.run(main())
