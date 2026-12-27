@@ -38,9 +38,17 @@ WELCOME_IMAGE_URL = os.getenv("WELCOME_IMAGE_URL", "")
 REMINDER_IMAGE_URL = os.getenv("REMINDER_IMAGE_URL", "")
 
 # --- Database Setup (MongoDB) ---
-client = MongoClient(MONGO_URI)
-db = client["telegram_subscription_bot"]
-users_col = db["users"]
+users_col = None
+try:
+    if MONGO_URI:
+        client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=5000)
+        db = client["telegram_subscription_bot"]
+        users_col = db["users"]
+        logger.info("MongoDB client initialized.")
+    else:
+        logger.error("MONGO_URI is not set!")
+except Exception as e:
+    logger.error(f"MongoDB connection error: {e}")
 
 # --- Flask App for Render Health Check ---
 app = Flask(__name__)
@@ -67,6 +75,9 @@ def generate_upi_qr(amount, upi_id):
 
 def approve_user_db(user_id):
     now = datetime.utcnow()
+    if users_col is None:
+        return now + timedelta(days=30)
+
     user = users_col.find_one({"user_id": user_id})
     if user and user.get("expiry_date") and user["expiry_date"] > now:
         new_expiry = user["expiry_date"] + timedelta(days=30)
@@ -83,11 +94,18 @@ def approve_user_db(user_id):
 # --- Bot Handlers ---
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
-    users_col.update_one(
-        {"user_id": user.id},
-        {"$setOnInsert": {"username": user.username, "status": "inactive"}},
-        upsert=True,
-    )
+    logger.info(f"/start received from user {user.id} (@{user.username})")
+
+    # Save user to DB safely
+    if users_col is not None:
+        try:
+            users_col.update_one(
+                {"user_id": user.id},
+                {"$setOnInsert": {"username": user.username, "status": "inactive"}},
+                upsert=True,
+            )
+        except Exception as e:
+            logger.error(f"DB error in /start: {e}")
 
     keyboard = [
         [InlineKeyboardButton("💳 Pay Now", callback_data="pay_now")],
@@ -98,17 +116,25 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"👋 Welcome, {user.first_name}!\n\n"
         f"Get access to our Daily Videos for 30 days.\n"
         f"💰 Plan Amount: ₹{PLAN_AMOUNT}\n\n"
-        "Click **Pay Now** below to get the payment QR code."
+        "Click *Pay Now* below to get the payment QR code."
     )
 
     if WELCOME_IMAGE_URL:
-        await update.message.reply_photo(
-            photo=WELCOME_IMAGE_URL, caption=caption, reply_markup=reply_markup, parse_mode="Markdown"
-        )
-    else:
-        await update.message.reply_text(
-            caption, reply_markup=reply_markup, parse_mode="Markdown"
-        )
+        try:
+            await update.message.reply_photo(
+                photo=WELCOME_IMAGE_URL,
+                caption=caption,
+                reply_markup=reply_markup,
+                parse_mode="Markdown",
+            )
+            return
+        except Exception as e:
+            logger.error(f"Failed to send WELCOME_IMAGE_URL: {e}")
+
+    # Fallback to text message if no image or image failed
+    await update.message.reply_text(
+        caption, reply_markup=reply_markup, parse_mode="Markdown"
+    )
 
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -119,9 +145,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data == "pay_now":
         qr_img = generate_upi_qr(PLAN_AMOUNT, UPI_ID)
         caption = (
-            f"📲 **Scan & Pay ₹{PLAN_AMOUNT}**\n"
+            f"📲 *Scan & Pay ₹{PLAN_AMOUNT}*\n"
             f"UPI ID: `{UPI_ID}`\n\n"
-            "After paying, **send the payment screenshot here**.\n"
+            "After paying, *send the payment screenshot here*.\n"
             "Once approved by Admin, your 30-day subscription will start immediately!"
         )
         await query.message.reply_photo(photo=qr_img, caption=caption, parse_mode="Markdown")
@@ -135,13 +161,13 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         expiry_str = new_expiry.strftime("%Y-%m-%d")
 
         await query.edit_message_caption(
-            caption=f"✅ **APPROVED**\nUser ID: `{target_user_id}`\nValid until: `{expiry_str}`",
+            caption=f"✅ *APPROVED*\nUser ID: `{target_user_id}`\nValid until: `{expiry_str}`",
             parse_mode="Markdown",
         )
         try:
             await context.bot.send_message(
                 chat_id=target_user_id,
-                text=f"🎉 **Payment Approved!**\nYour subscription is active until **{expiry_str}**.\nYou will now receive daily videos automatically!",
+                text=f"🎉 *Payment Approved!*\nYour subscription is active until *{expiry_str}*.\nYou will now receive daily videos automatically!",
                 parse_mode="Markdown",
             )
         except Exception as e:
@@ -154,7 +180,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         target_user_id = int(data.split("_")[1])
 
         await query.edit_message_caption(
-            caption=f"❌ **REJECTED**\nUser ID: `{target_user_id}`",
+            caption=f"❌ *REJECTED*\nUser ID: `{target_user_id}`",
             parse_mode="Markdown",
         )
         try:
@@ -166,7 +192,6 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             logger.error(f"Could not notify user {target_user_id}: {e}")
 
 async def handle_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    # Only handle private messages from users (not the admin group)
     if update.effective_chat.id == ADMIN_GROUP_ID:
         return
 
@@ -181,7 +206,7 @@ async def handle_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ]
     reply_markup = InlineKeyboardMarkup(keyboard)
     caption = (
-        f"🧾 **New Payment Screenshot**\n"
+        f"🧾 *New Payment Screenshot*\n"
         f"User: {user.first_name} (@{user.username})\n"
         f"User ID: `{user.id}`"
     )
@@ -198,8 +223,7 @@ async def handle_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 async def forward_admin_posts(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    # Forward messages posted in the Admin Group to all active subscribers
-    if update.effective_chat.id != ADMIN_GROUP_ID:
+    if update.effective_chat.id != ADMIN_GROUP_ID or users_col is None:
         return
 
     now = datetime.utcnow()
@@ -213,6 +237,9 @@ async def forward_admin_posts(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 # --- Scheduled Reminder Task ---
 async def check_expirations(application: Application):
+    if users_col is None:
+        return
+
     now = datetime.utcnow()
     five_days_later = now + timedelta(days=5)
 
@@ -230,8 +257,8 @@ async def check_expirations(application: Application):
         keyboard = [[InlineKeyboardButton("🔄 Next Month Recharge", callback_data="pay_now")]]
         reply_markup = InlineKeyboardMarkup(keyboard)
         caption = (
-            f"⏳ **Subscription Expiring Soon!**\n\n"
-            f"Your plan expires on **{expiry_str}**.\n"
+            f"⏳ *Subscription Expiring Soon!*\n\n"
+            f"Your plan expires on *{expiry_str}*.\n"
             "Renew now to continue receiving daily videos without interruption."
         )
         try:
@@ -249,10 +276,8 @@ async def check_expirations(application: Application):
 
 # --- Main Async Function ---
 async def main():
-    # Start Flask in a background thread for Render
     Thread(target=run_flask, daemon=True).start()
 
-    # Build the Telegram Application
     application = Application.builder().token(BOT_TOKEN).build()
 
     application.add_handler(CommandHandler("start", start))
@@ -265,19 +290,19 @@ async def main():
         )
     )
 
-    # Setup Scheduler
     scheduler = AsyncIOScheduler()
     scheduler.add_job(check_expirations, "interval", hours=12, args=[application])
     scheduler.start()
 
-    # Initialize and start polling manually inside the existing event loop
     await application.initialize()
     await application.start()
-    await application.updater.start_polling(allowed_updates=Update.ALL_TYPES)
+    await application.updater.start_polling(
+        allowed_updates=Update.ALL_TYPES,
+        drop_pending_updates=True
+    )
 
     logger.info("Bot is live and polling...")
 
-    # Keep the bot running forever
     try:
         while True:
             await asyncio.sleep(3600)
