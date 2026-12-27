@@ -241,6 +241,14 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         reply_markup = InlineKeyboardMarkup(contact_button)
 
         if action == "approve":
+            new_caption = (
+                f"⏳ <b>Processing approval...</b>\nUser ID: <code>{target_user_id}</code>"
+            )
+            try:
+                await query.edit_message_caption(caption=new_caption, parse_mode="HTML")
+            except TelegramError:
+                return  # ஏற்கனவே அழுத்தப்பட்டுவிட்டால் மீண்டும் இயங்காது
+
             new_expiry = approve_user_db(target_user_id)
             expiry_str = new_expiry.strftime("%Y-%m-%d")
             new_caption = (
@@ -319,7 +327,8 @@ async def handle_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 async def forward_admin_posts(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not ADMIN_GROUP_ID or update.effective_chat.id != ADMIN_GROUP_ID or users_col is None:
+    expected_chat_id = ADMIN_GROUP_ID if ADMIN_GROUP_ID else ADMIN_ID
+    if not expected_chat_id or update.effective_chat.id != expected_chat_id or users_col is None:
         return
 
     message = update.message
@@ -331,10 +340,18 @@ async def forward_admin_posts(update: Update, context: ContextTypes.DEFAULT_TYPE
     for user in active_users:
         uid = user["user_id"]
         try:
-            await send_with_retry(lambda u=uid: message.copy(chat_id=u))
+            if message.video:
+                # கேப்ஷன் இல்லாமல் வீடியோவை மட்டும் அனுப்பும்
+                await send_with_retry(
+                    lambda u=uid: context.bot.send_video(
+                        chat_id=u, video=message.video.file_id
+                    )
+                )
+            else:
+                await send_with_retry(lambda u=uid: message.copy(chat_id=u))
             await asyncio.sleep(BROADCAST_SLEEP_SECONDS)
         except Exception as e:
-            logger.error(f"Failed to copy post to {uid}: {e}")
+            logger.error(f"Failed to send post to {uid}: {e}")
 
 async def check_expirations(application: Application):
     if users_col is None:
