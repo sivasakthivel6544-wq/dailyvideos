@@ -1,0 +1,5 @@
+python-telegram-bot[job-queue]==21.6
+pymongo==4.10.1
+qrcode[pil]==8.0
+yt-dlp==2024.10.22
+Flask==3.0.3
