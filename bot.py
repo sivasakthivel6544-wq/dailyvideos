@@ -97,13 +97,12 @@ def approve_user_db(user_id):
 def download_video_from_url(url: str) -> tuple[str | None, str | None]:
     """
     Downloads a single-file video (no ffmpeg merge needed) using yt-dlp.
+    Uses cookies.txt if available to bypass age-restrictions / login walls.
     Returns (file_path, error_message).
     """
     unique_id = uuid.uuid4().hex
     output_template = f"video_{unique_id}.%(ext)s"
 
-    # Prefer a single progressive MP4 stream with both video and audio
-    # so yt-dlp does NOT require ffmpeg to merge separate streams.
     ydl_opts = {
         "outtmpl": output_template,
         "format": "best[ext=mp4][vcodec!=none][acodec!=none]/best[ext=mp4]/b",
@@ -121,6 +120,10 @@ def download_video_from_url(url: str) -> tuple[str | None, str | None]:
         },
     }
 
+    # Automatically load cookies.txt if uploaded to the repository root
+    if os.path.exists("cookies.txt"):
+        ydl_opts["cookiefile"] = "cookies.txt"
+
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=True)
@@ -129,7 +132,6 @@ def download_video_from_url(url: str) -> tuple[str | None, str | None]:
         if os.path.exists(filename):
             return filename, None
 
-        # Fallback: check if any file was created with our unique_id
         for f in os.listdir("."):
             if f.startswith(f"video_{unique_id}"):
                 return f, None
@@ -137,7 +139,6 @@ def download_video_from_url(url: str) -> tuple[str | None, str | None]:
         return None, "Downloaded file not found on server."
     except Exception as e:
         logger.error(f"yt-dlp download failed for {url}: {e}")
-        # Clean up any partial files
         for f in os.listdir("."):
             if f.startswith(f"video_{unique_id}"):
                 try:
@@ -328,7 +329,6 @@ async def forward_admin_posts(update: Update, context: ContextTypes.DEFAULT_TYPE
                         pass
             return
         else:
-            # Show a short error reason instead of silently forwarding the link
             short_error = (error_msg or "Unknown error")[:300]
             await status_msg.edit_text(
                 f"⚠️ Could not download video from this link.\nReason: `{short_error}`",
