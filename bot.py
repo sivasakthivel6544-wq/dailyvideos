@@ -1,19 +1,18 @@
 import os
 import io
-import re
-import uuid
+import html
 import logging
 import asyncio
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from threading import Thread
 
 import qrcode
-import yt_dlp
 from flask import Flask
 from pymongo import MongoClient
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.error import RetryAfter, TelegramError
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -40,18 +39,26 @@ PLAN_AMOUNT = os.getenv("PLAN_AMOUNT", "199")
 WELCOME_IMAGE_URL = os.getenv("WELCOME_IMAGE_URL", "")
 REMINDER_IMAGE_URL = os.getenv("REMINDER_IMAGE_URL", "")
 
+# Target ~25 messages/sec across broadcasts
+BROADCAST_SLEEP_SECONDS = 0.04
+
+if not BOT_TOKEN:
+    raise RuntimeError("BOT_TOKEN environment variable is required.")
+
 # --- Database Setup (MongoDB) ---
 users_col = None
-try:
-    if MONGO_URI:
+if MONGO_URI:
+    try:
         client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=5000)
         db = client["telegram_subscription_bot"]
         users_col = db["users"]
+        users_col.create_index("user_id", unique=True)
+        users_col.create_index([("status", 1), ("expiry_date", 1)])
         logger.info("MongoDB client initialized.")
-    else:
-        logger.error("MONGO_URI is not set!")
-except Exception as e:
-    logger.error(f"MongoDB connection error: {e}")
+    except Exception as e:
+        logger.error(f"MongoDB connection error: {e}")
+else:
+    logger.error("MONGO_URI is not set!")
 
 # --- Flask App for Render Health Check ---
 app = Flask(__name__)
@@ -62,10 +69,13 @@ def health_check():
 
 def run_flask():
     port = int(os.environ.get("PORT", 10000))
-    app.run(host="0.0.0.0", port=port)
+    app.run(host="0.0.0.0", port=port, use_reloader=False)
 
 # --- Helper Functions ---
-def generate_upi_qr(amount, upi_id):
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+def generate_upi_qr(amount: str, upi_id: str) -> io.BytesIO:
     upi_url = f"upi://pay?pa={upi_id}&pn=Subscription&am={amount}&cu=INR"
     qr = qrcode.QRCode(version=1, box_size=10, border=4)
     qr.add_data(upi_url)
@@ -76,16 +86,18 @@ def generate_upi_qr(amount, upi_id):
     bio.seek(0)
     return bio
 
-def approve_user_db(user_id):
-    now = datetime.utcnow()
+def approve_user_db(user_id: int) -> datetime:
+    now = utc_now()
     if users_col is None:
         return now + timedelta(days=30)
 
     user = users_col.find_one({"user_id": user_id})
-    if user and user.get("expiry_date") and user["expiry_date"] > now:
-        new_expiry = user["expiry_date"] + timedelta(days=30)
-    else:
-        new_expiry = now + timedelta(days=30)
+    current_expiry = user.get("expiry_date") if user else None
+    if current_expiry and current_expiry.tzinfo is None:
+        current_expiry = current_expiry.replace(tzinfo=timezone.utc)
+
+    base = current_expiry if (current_expiry and current_expiry > now) else now
+    new_expiry = base + timedelta(days=30)
 
     users_col.update_one(
         {"user_id": user_id},
@@ -94,64 +106,18 @@ def approve_user_db(user_id):
     )
     return new_expiry
 
-def download_video_from_url(url: str) -> tuple[str | None, str | None]:
-    """
-    Downloads a single-file video (no ffmpeg merge needed) using yt-dlp.
-    Uses cookies.txt if available to bypass age-restrictions / login walls.
-    Returns (file_path, error_message).
-    """
-    unique_id = uuid.uuid4().hex
-    output_template = f"video_{unique_id}.%(ext)s"
-
-    ydl_opts = {
-        "outtmpl": output_template,
-        "format": "best[ext=mp4][vcodec!=none][acodec!=none]/best[ext=mp4]/b",
-        "noplaylist": True,
-        "quiet": True,
-        "no_warnings": True,
-        "max_filesize": 48 * 1024 * 1024,  # ~50MB Telegram bot upload limit
-        "geo_bypass": True,
-        "http_headers": {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/124.0.0.0 Safari/537.36"
-            )
-        },
-    }
-
-    # Automatically load cookies.txt if uploaded to the repository root
-    if os.path.exists("cookies.txt"):
-        ydl_opts["cookiefile"] = "cookies.txt"
-
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-            filename = ydl.prepare_filename(info)
-
-        if os.path.exists(filename):
-            return filename, None
-
-        for f in os.listdir("."):
-            if f.startswith(f"video_{unique_id}"):
-                return f, None
-
-        return None, "Downloaded file not found on server."
-    except Exception as e:
-        logger.error(f"yt-dlp download failed for {url}: {e}")
-        for f in os.listdir("."):
-            if f.startswith(f"video_{unique_id}"):
-                try:
-                    os.remove(f)
-                except Exception:
-                    pass
-        return None, str(e)
+async def send_with_retry(coro_factory, max_retries: int = 2):
+    for attempt in range(max_retries + 1):
+        try:
+            return await coro_factory()
+        except RetryAfter as e:
+            if attempt == max_retries:
+                raise
+            await asyncio.sleep(float(e.retry_after) + 1.0)
 
 # --- Bot Handlers ---
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
-    logger.info(f"/start received from user {user.id} (@{user.username})")
-
     if users_col is not None:
         try:
             users_col.update_one(
@@ -167,11 +133,12 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         [InlineKeyboardButton("👤 Contact Admin", url=f"https://t.me/{ADMIN_USERNAME}")],
     ]
     reply_markup = InlineKeyboardMarkup(keyboard)
+    safe_name = html.escape(user.first_name or "there")
     caption = (
-        f"👋 Welcome, {user.first_name}!\n\n"
+        f"👋 Welcome, <b>{safe_name}</b>!\n\n"
         f"Get access to our Daily Videos for 30 days.\n"
-        f"💰 Plan Amount: ₹{PLAN_AMOUNT}\n\n"
-        "Click *Pay Now* below to get the payment QR code."
+        f"💰 Plan Amount: ₹{html.escape(str(PLAN_AMOUNT))}\n\n"
+        "Click <b>Pay Now</b> below to get the payment QR code."
     )
 
     if WELCOME_IMAGE_URL:
@@ -180,15 +147,13 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 photo=WELCOME_IMAGE_URL,
                 caption=caption,
                 reply_markup=reply_markup,
-                parse_mode="Markdown",
+                parse_mode="HTML",
             )
             return
         except Exception as e:
             logger.error(f"Failed to send WELCOME_IMAGE_URL: {e}")
 
-    await update.message.reply_text(
-        caption, reply_markup=reply_markup, parse_mode="Markdown"
-    )
+    await update.message.reply_text(caption, reply_markup=reply_markup, parse_mode="HTML")
 
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -198,52 +163,54 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data == "pay_now":
         qr_img = generate_upi_qr(PLAN_AMOUNT, UPI_ID)
         caption = (
-            f"📲 *Scan & Pay ₹{PLAN_AMOUNT}*\n"
-            f"UPI ID: `{UPI_ID}`\n\n"
-            "After paying, *send the payment screenshot here*.\n"
+            f"📲 <b>Scan &amp; Pay ₹{html.escape(str(PLAN_AMOUNT))}</b>\n"
+            f"UPI ID: <code>{html.escape(UPI_ID)}</code>\n\n"
+            "After paying, <b>send the payment screenshot here</b>.\n"
             "Once approved by Admin, your 30-day subscription will start immediately!"
         )
-        await query.message.reply_photo(photo=qr_img, caption=caption, parse_mode="Markdown")
+        await query.message.reply_photo(photo=qr_img, caption=caption, parse_mode="HTML")
 
-    elif data.startswith("approve_"):
+    elif data.startswith(("approve_", "reject_")):
         if query.from_user.id != ADMIN_ID:
+            await query.answer("Admins only.", show_alert=True)
             return
-        target_user_id = int(data.split("_")[1])
-        new_expiry = approve_user_db(target_user_id)
-        expiry_str = new_expiry.strftime("%Y-%m-%d")
 
-        await query.edit_message_caption(
-            caption=f"✅ *APPROVED*\nUser ID: `{target_user_id}`\nValid until: `{expiry_str}`",
-            parse_mode="Markdown",
-        )
-        try:
-            await context.bot.send_message(
-                chat_id=target_user_id,
-                text=f"🎉 *Payment Approved!*\nYour subscription is active until *{expiry_str}*.\nYou will now receive daily videos automatically!",
-                parse_mode="Markdown",
+        action, raw_id = data.split("_", 1)
+        target_user_id = int(raw_id)
+
+        if action == "approve":
+            new_expiry = approve_user_db(target_user_id)
+            expiry_str = new_expiry.strftime("%Y-%m-%d")
+            new_caption = (
+                f"✅ <b>APPROVED</b>\nUser ID: <code>{target_user_id}</code>\n"
+                f"Valid until: <code>{expiry_str}</code>"
             )
-        except Exception as e:
-            logger.error(f"Could not notify user {target_user_id}: {e}")
-
-    elif data.startswith("reject_"):
-        if query.from_user.id != ADMIN_ID:
-            return
-        target_user_id = int(data.split("_")[1])
-
-        await query.edit_message_caption(
-            caption=f"❌ *REJECTED*\nUser ID: `{target_user_id}`",
-            parse_mode="Markdown",
-        )
-        try:
-            await context.bot.send_message(
-                chat_id=target_user_id,
-                text="❌ Your payment screenshot could not be verified. Please contact Admin or try again.",
+            user_msg = (
+                f"🎉 <b>Payment Approved!</b>\nYour subscription is active until "
+                f"<b>{expiry_str}</b>.\nYou will now receive daily videos automatically!"
             )
+        else:
+            new_caption = f"❌ <b>REJECTED</b>\nUser ID: <code>{target_user_id}</code>"
+            user_msg = (
+                " be verified. "
+                "Please contact Admin or try again."
+            )
+
+        try:
+            await query.edit_message_caption(caption=new_caption, parse_mode="HTML")
+        except TelegramError as e:
+            logger.warning(f"Could not edit approval caption: {e}")
+
+        try:
+            await context.bot.send_message(chat_id=target_user_id, text=user_msg, parse_mode="HTML")
         except Exception as e:
             logger.error(f"Could not notify user {target_user_id}: {e}")
 
 async def handle_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_chat.id == ADMIN_GROUP_ID:
+    if ADMIN_GROUP_ID and update.effective_chat.id == ADMIN_GROUP_ID:
+        return
+    if not ADMIN_ID:
+        logger.error("ADMIN_ID is not configured; cannot forward screenshot.")
         return
 
     user = update.effective_user
@@ -255,130 +222,96 @@ async def handle_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE):
             InlineKeyboardButton("❌ Reject", callback_data=f"reject_{user.id}"),
         ]
     ]
-    reply_markup = InlineKeyboardMarkup(keyboard)
     caption = (
-        f"🧾 *New Payment Screenshot*\n"
-        f"User: {user.first_name} (@{user.username})\n"
-        f"User ID: `{user.id}`"
+        f"🧾 <b>New Payment Screenshot</b>\n"
+        f"User: {html.escape(user.first_name or '')} (@{html.escape(user.username or 'none')})\n"
+        f"User ID: <code>{user.id}</code>"
     )
 
     await context.bot.send_photo(
         chat_id=ADMIN_ID,
         photo=photo,
         caption=caption,
-        reply_markup=reply_markup,
-        parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup(keyboard),
+        parse_mode="HTML",
     )
     await update.message.reply_text(
         "✅ Screenshot received! Please wait while Admin verifies your payment."
     )
 
 async def forward_admin_posts(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_chat.id != ADMIN_GROUP_ID or users_col is None:
+    if not ADMIN_GROUP_ID or update.effective_chat.id != ADMIN_GROUP_ID or users_col is None:
         return
 
     message = update.message
-    now = datetime.utcnow()
+    now = utc_now()
     active_users = list(users_col.find({"status": "active", "expiry_date": {"$gt": now}}))
-
     if not active_users:
         return
 
-    # 1. Check if the message is text containing a URL
-    text_content = message.text or message.caption or ""
-    url_match = re.search(r"https?://\S+", text_content)
-
-    if url_match and not message.video and not message.photo and not message.document:
-        url = url_match.group(0)
-        status_msg = await message.reply_text("⏳ Downloading video from link...")
-
-        video_path, error_msg = await asyncio.to_thread(download_video_from_url, url)
-
-        if video_path:
-            try:
-                sent_count = 0
-                file_id = None
-
-                for user in active_users:
-                    try:
-                        if file_id:
-                            await context.bot.send_video(
-                                chat_id=user["user_id"],
-                                video=file_id,
-                                supports_streaming=True,
-                            )
-                        else:
-                            with open(video_path, "rb") as video_file:
-                                sent_msg = await context.bot.send_video(
-                                    chat_id=user["user_id"],
-                                    video=video_file,
-                                    supports_streaming=True,
-                                )
-                                if sent_msg.video:
-                                    file_id = sent_msg.video.file_id
-                        sent_count += 1
-                    except Exception as e:
-                        logger.error(f"Failed to send downloaded video to {user['user_id']}: {e}")
-
-                await status_msg.edit_text(f"✅ Video downloaded and sent to {sent_count} active users!")
-            finally:
-                if os.path.exists(video_path):
-                    try:
-                        os.remove(video_path)
-                    except Exception:
-                        pass
-            return
-        else:
-            short_error = (error_msg or "Unknown error")[:300]
-            await status_msg.edit_text(
-                f"⚠️ Could not download video from this link.\nReason: `{short_error}`",
-                parse_mode="Markdown",
-            )
-            return
-
-    # 2. Default: Copy Photo, Video, Document, or Text directly to active subscribers
+    # Broadcast via native server-side copy to bypass download limits
     for user in active_users:
+        uid = user["user_id"]
         try:
-            await message.copy(chat_id=user["user_id"])
+            await send_with_retry(lambda u=uid: message.copy(chat_id=u))
+            await asyncio.sleep(BROADCAST_SLEEP_SECONDS)
         except Exception as e:
-            logger.error(f"Failed to send post to {user['user_id']}: {e}")
+            logger.error(f"Failed to copy post to {uid}: {e}")
 
-# --- Scheduled Reminder Task ---
 async def check_expirations(application: Application):
     if users_col is None:
         return
 
-    now = datetime.utcnow()
+    now = utc_now()
     five_days_later = now + timedelta(days=5)
 
-    expiring_users = users_col.find(
-        {
-            "status": "active",
-            "expiry_date": {"$lte": five_days_later, "$gt": now},
-            "reminded": {"$ne": True},
-        }
+    users_col.update_many(
+        {"status": "active", "expiry_date": {"$lte": now}},
+        {"$set": {"status": "expired"}},
+    )
+
+    expiring_users = list(
+        users_col.find(
+            {
+                "status": "active",
+                "expiry_date": {"$lte": five_days_later, "$gt": now},
+                "reminded": {"$ne": True},
+            }
+        )
     )
 
     for user in expiring_users:
         user_id = user["user_id"]
-        expiry_str = user["expiry_date"].strftime("%Y-%m-%d")
+        expiry_dt = user["expiry_date"]
+        if expiry_dt.tzinfo is None:
+            expiry_dt = expiry_dt.replace(tzinfo=timezone.utc)
+        expiry_str = expiry_dt.strftime("%Y-%m-%d")
+
         keyboard = [[InlineKeyboardButton("🔄 Next Month Recharge", callback_data="pay_now")]]
         reply_markup = InlineKeyboardMarkup(keyboard)
         caption = (
-            f"⏳ *Subscription Expiring Soon!*\n\n"
-            f"Your plan expires on *{expiry_str}*.\n"
+            f"⏳ <b>Subscription Expiring Soon!</b>\n\n"
+            f"Your plan expires on <b>{expiry_str}</b>.\n"
             "Renew now to continue receiving daily videos without interruption."
         )
         try:
             if REMINDER_IMAGE_URL:
                 await application.bot.send_photo(
-                    chat_id=user_id, photo=REMINDER_IMAGE_URL, caption=caption, reply_markup=reply_markup, parse_mode="Markdown"
+                    chat_id=user_id,
+                    photo=REMINDER_IMAGE_URL,
+                    caption=caption,
+                    reply_markup=reply_markup,
+                    parse_mode="HTML",
                 )
             else:
                 await application.bot.send_message(
-                    chat_id=user_id, text=caption, reply_markup=reply_markup, parse_mode="Markdown"
+                    chat_id=user_id,
+                    text=caption,
+                    reply_markup=reply_markup,
+                    parse_mode="HTML",
                 )
             users_col.update_one({"user_id": user_id}, {"$set": {"reminded": True}})
+            await asyncio.sleep(BROADCAST_SLEEP_SECONDS)
         except Exception as e:
             logger.error(f"Reminder failed for {user_id}: {e}")
 
@@ -390,16 +323,21 @@ async def main():
 
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CallbackQueryHandler(button_handler))
-    application.add_handler(MessageHandler(filters.PHOTO & filters.ChatType.PRIVATE, handle_screenshot))
+    application.add_handler(
+        MessageHandler(filters.PHOTO & filters.ChatType.PRIVATE, handle_screenshot)
+    )
+
+    admin_filter = (
+        filters.Chat(chat_id=ADMIN_GROUP_ID) if ADMIN_GROUP_ID else filters.Chat(chat_id=ADMIN_ID)
+    )
     application.add_handler(
         MessageHandler(
-            (filters.VIDEO | filters.PHOTO | filters.TEXT | filters.Document.ALL)
-            & filters.Chat(chat_id=ADMIN_GROUP_ID),
+            (filters.VIDEO | filters.PHOTO | filters.TEXT | filters.Document.ALL) & admin_filter,
             forward_admin_posts,
         )
     )
 
-    scheduler = AsyncIOScheduler()
+    scheduler = AsyncIOScheduler(timezone="UTC")
     scheduler.add_job(check_expirations, "interval", hours=12, args=[application])
     scheduler.start()
 
@@ -407,15 +345,16 @@ async def main():
     await application.start()
     await application.updater.start_polling(
         allowed_updates=Update.ALL_TYPES,
-        drop_pending_updates=True
+        drop_pending_updates=True,
     )
 
     logger.info("Bot is live and polling...")
 
+    stop_event = asyncio.Event()
     try:
-        while True:
-            await asyncio.sleep(3600)
-    except (KeyboardInterrupt, SystemExit):
+        await stop_event.wait()
+    finally:
+        scheduler.shutdown(wait=False)
         await application.updater.stop()
         await application.stop()
         await application.shutdown()
