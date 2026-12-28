@@ -99,21 +99,25 @@ def build_approval_message(expiry_str: str) -> str:
         f"(No extra group, videos received in this bot)"
     )
 
-def approve_user_db(user_id: int) -> datetime:
+def approve_user_db(user_id: int) -> datetime | None:
+    """Only approves and increments total_payments if payment_status is 'pending'."""
     now = utc_now()
     if users_col is None:
         return now + timedelta(days=30)
 
-    user = users_col.find_one({"user_id": user_id})
-    current_expiry = user.get("expiry_date") if user else None
+    user = users_col.find_one({"user_id": user_id, "payment_status": "pending"})
+    if not user:
+        return None
+
+    current_expiry = user.get("expiry_date")
     if current_expiry and current_expiry.tzinfo is None:
         current_expiry = current_expiry.replace(tzinfo=timezone.utc)
 
     base = current_expiry if (current_expiry and current_expiry > now) else now
     new_expiry = base + timedelta(days=30)
 
-    users_col.update_one(
-        {"user_id": user_id},
+    result = users_col.update_one(
+        {"user_id": user_id, "payment_status": "pending"},
         {
             "$set": {
                 "status": "active",
@@ -123,8 +127,9 @@ def approve_user_db(user_id: int) -> datetime:
             },
             "$inc": {"total_payments": 1},
         },
-        upsert=True,
     )
+    if result.modified_count == 0:
+        return None
     return new_expiry
 
 async def send_with_retry(coro_factory, max_retries: int = 2):
@@ -141,13 +146,10 @@ async def auto_approve_task(bot, user_id: int, admin_chat_id: int, admin_msg_id:
     try:
         await asyncio.sleep(AUTO_APPROVE_SECONDS)
 
-        # ஏற்கனவே அட்மின் பிராசஸ் செய்துவிட்டாரா எனச் சரிபார்த்தல்
-        if users_col is not None:
-            user = users_col.find_one({"user_id": user_id})
-            if not user or user.get("payment_status") != "pending":
-                return
-
         new_expiry = approve_user_db(user_id)
+        if not new_expiry:
+            return  # ஏற்கனவே அட்மின் பிராசஸ் செய்துவிட்டார்
+
         expiry_str = new_expiry.strftime("%Y-%m-%d")
 
         # அட்மினுக்கு அனுப்பிய ஸ்கிரீன்ஷாட் கேப்ஷனை அப்டேட் செய்தல்
@@ -238,6 +240,13 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ]
     })
 
+    # ஒவ்வொரு முறை கட்டணம் செலுத்தியவர்களின் எண்ணிக்கை
+    payments_1 = users_col.count_documents({"total_payments": 1})
+    payments_2 = users_col.count_documents({"total_payments": 2})
+    payments_3 = users_col.count_documents({"total_payments": 3})
+    payments_4 = users_col.count_documents({"total_payments": 4})
+    payments_5_plus = users_col.count_documents({"total_payments": {"$gte": 5}})
+
     pipeline = [
         {"$group": {"_id": None, "total_payments": {"$sum": {"$ifNull": ["$total_payments", 0]}}}}
     ]
@@ -263,7 +272,13 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"✅ <b>Active Subscribers:</b> {active_users}\n"
         f"⏳ <b>Expired (Not Renewed):</b> {expired_users}\n"
         f"🧾 <b>Total Payments Approved:</b> {total_payments_count}\n"
-        f"💰 <b>Total Revenue:</b> ₹{total_revenue:,}"
+        f"💰 <b>Total Revenue:</b> ₹{total_revenue:,}\n\n"
+        "🔄 <b>சந்தா புதுப்பிப்பு விவரங்கள்:</b>\n"
+        f"• 1 முறை செலுத்தியவர்கள்: {payments_1}\n"
+        f"• 2 முறை செலுத்தியவர்கள்: {payments_2}\n"
+        f"• 3 முறை செலுத்தியவர்கள்: {payments_3}\n"
+        f"• 4 முறை செலுத்தியவர்கள்: {payments_4}\n"
+        f"• 5-க்கு மேல் செலுத்தியவர்கள்: {payments_5_plus}"
     )
 
     await update.message.reply_text(stats_msg, parse_mode="HTML")
@@ -330,15 +345,18 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         reply_markup = InlineKeyboardMarkup(contact_button)
 
         if action == "approve":
-            new_caption = (
-                f"⏳ <b>Processing approval...</b>\nUser ID: <code>{target_user_id}</code>"
-            )
-            try:
-                await query.edit_message_caption(caption=new_caption, parse_mode="HTML")
-            except TelegramError:
+            new_expiry = approve_user_db(target_user_id)
+            if not new_expiry:
+                await query.answer("Already approved or no pending payment.", show_alert=True)
+                try:
+                    await query.edit_message_caption(
+                        caption=f"ℹ️ <b>Already processed</b>\nUser ID: <code>{target_user_id}</code>",
+                        parse_mode="HTML",
+                    )
+                except TelegramError:
+                    pass
                 return
 
-            new_expiry = approve_user_db(target_user_id)
             expiry_str = new_expiry.strftime("%Y-%m-%d")
             new_caption = (
                 f"✅ <b>APPROVED</b>\nUser ID: <code>{target_user_id}</code>\n"
@@ -389,16 +407,34 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             logger.error(f"Could not notify user {target_user_id}: {e}")
 
 async def handle_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    # அட்மின் குரூப் அல்லது அட்மின் பிரைவேட் மெசேஜைக் குழப்பாமல் தவிர்க்க
     if ADMIN_GROUP_ID and update.effective_chat.id == ADMIN_GROUP_ID:
-        return
-    if not ADMIN_GROUP_ID and update.effective_user.id == ADMIN_ID:
         return
     if not ADMIN_ID:
         logger.error("ADMIN_ID is not configured; cannot forward screenshot.")
         return
 
     user = update.effective_user
+    now = utc_now()
+
+    # ஏற்கனவே active அல்லது pending நிலையில் உள்ளதா என சரிபார்த்தல்
+    if users_col is not None:
+        existing_user = users_col.find_one({"user_id": user.id})
+        if existing_user:
+            status = existing_user.get("status")
+            expiry_date = existing_user.get("expiry_date")
+            if expiry_date and expiry_date.tzinfo is None:
+                expiry_date = expiry_date.replace(tzinfo=timezone.utc)
+            pay_status = existing_user.get("payment_status")
+
+            if status == "active" and expiry_date and expiry_date > now:
+                await update.message.reply_text("✅ நீங்கள் ஏற்கனவே ஆக்டிவ் சந்தாதாரராக உள்ளீர்கள்.")
+                return
+            elif pay_status == "pending":
+                await update.message.reply_text(
+                    "⏳ உங்கள் முந்தைய கட்டணச் சரிபார்ப்பு நிலுவையில் உள்ளது. தயவுசெய்து காத்திருக்கவும்."
+                )
+                return
+
     photo = update.message.photo[-1].file_id
 
     # டேட்டாபேஸில் pending எனப் பதிவு செய்தல்
@@ -430,13 +466,20 @@ async def handle_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"⏱ <i>Auto-approves in 10 minutes if not processed.</i>"
     )
 
-    sent_msg = await context.bot.send_photo(
-        chat_id=ADMIN_ID,
-        photo=photo,
-        caption=caption,
-        reply_markup=InlineKeyboardMarkup(keyboard),
-        parse_mode="HTML",
-    )
+    try:
+        sent_msg = await context.bot.send_photo(
+            chat_id=ADMIN_ID,
+            photo=photo,
+            caption=caption,
+            reply_markup=InlineKeyboardMarkup(keyboard),
+            parse_mode="HTML",
+        )
+    except TelegramError as e:
+        logger.error(f"Failed to forward screenshot to admin {ADMIN_ID}: {e}")
+        await update.message.reply_text(
+            "⚠️ ஸ்கிரீன்ஷாட்டை அட்மினுக்கு அனுப்புவதில் சிக்கல். தயவுசெய்து சிறிது நேரம் கழித்து முயற்சிக்கவும்."
+        )
+        return
 
     # 10 நிமிட ஆட்டோ-அப்ரூவல் டைமரை பேக்ரவுண்டில் தொடங்குதல்
     task = asyncio.create_task(
@@ -546,9 +589,11 @@ async def main():
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("stats", stats_command))
     application.add_handler(CallbackQueryHandler(button_handler))
-    application.add_handler(
-        MessageHandler(filters.PHOTO & filters.ChatType.PRIVATE, handle_screenshot)
-    )
+
+    screenshot_filter = filters.PHOTO & filters.ChatType.PRIVATE
+    if ADMIN_ID:
+        screenshot_filter &= ~filters.User(user_id=ADMIN_ID)
+    application.add_handler(MessageHandler(screenshot_filter, handle_screenshot))
 
     admin_filter = (
         filters.Chat(chat_id=ADMIN_GROUP_ID) if ADMIN_GROUP_ID else filters.Chat(chat_id=ADMIN_ID)
