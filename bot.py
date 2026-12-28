@@ -35,6 +35,7 @@ ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 ADMIN_GROUP_ID = int(os.getenv("ADMIN_GROUP_ID", "0"))
 ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "admin")
 UPI_ID = os.getenv("UPI_ID", "yourupi@bank")
+NEW_UPI_ID = os.getenv("NEW_UPI_ID", "otherupi@bank")
 PLAN_AMOUNT = os.getenv("PLAN_AMOUNT", "199")
 WELCOME_IMAGE_URL = os.getenv("WELCOME_IMAGE_URL", "")
 REMINDER_IMAGE_URL = os.getenv("REMINDER_IMAGE_URL", "")
@@ -272,10 +273,23 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data = query.data
 
     if data == "pay_now":
-        qr_img = generate_upi_qr(PLAN_AMOUNT, UPI_ID)
+        caption = "Choose your payment app to scan and pay:"
+        keyboard = [
+            [InlineKeyboardButton("Google Pay", callback_data="pay_gpay")],
+            [InlineKeyboardButton("PhonePe", callback_data="pay_phonepe")],
+            [InlineKeyboardButton("Paytm", callback_data="pay_paytm")],
+            [InlineKeyboardButton("Other UPI Apps", callback_data="pay_other")],
+        ]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+        await query.message.reply_text(caption, reply_markup=reply_markup)
+
+    elif data.startswith("pay_"):
+        upi_to_use = UPI_ID if data == "pay_gpay" else NEW_UPI_ID
+
+        qr_img = generate_upi_qr(PLAN_AMOUNT, upi_to_use)
         caption = (
             f"📲 <b>Scan &amp; Pay ₹{html.escape(str(PLAN_AMOUNT))}</b>\n"
-            f"UPI ID: <code>{html.escape(UPI_ID)}</code>\n\n"
+            f"UPI ID: <code>{html.escape(upi_to_use)}</code>\n\n"
             "After paying, <b>send the payment screenshot here</b>.\n"
             "Once approved by Admin, your 30-day subscription will start immediately!"
         )
