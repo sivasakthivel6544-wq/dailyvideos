@@ -1,3 +1,4 @@
+import os
 import io
 import html
 import logging
@@ -353,7 +354,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
             new_caption = f"❌ <b>REJECTED (Fake/Edited)</b>\nUser ID: <code>{target_user_id}</code>"
             user_msg = (
-                " appears to be a fake or edited screenshot.</b>\n"
+                "❌ <b>This appears to be a fake or edited screenshot.</b>\n"
                 "Please send a valid payment screenshot to activate your subscription."
             )
 
@@ -419,7 +420,7 @@ async def handle_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ],
         [
             InlineKeyboardButton("❌ Fake/Edited", callback_data=f"fake_{user.id}"),
-            InlineKeyboardButton("data=f"old_{user.id}"),
+            InlineKeyboardButton("❌ Old Screenshot", callback_data=f"old_{user.id}"),
         ],
     ]
     caption = (
