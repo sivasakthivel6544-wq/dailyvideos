@@ -8,7 +8,7 @@ from threading import Thread
 
 import qrcode
 from flask import Flask
-from pymongo import MongoClient
+from pymongo import MongoClient, ReturnDocument
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
@@ -48,11 +48,12 @@ if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN environment variable is required.")
 
 # --- Database Setup (MongoDB) ---
+mongo_client = None
 users_col = None
 if MONGO_URI:
     try:
-        client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=5000)
-        db = client["telegram_subscription_bot"]
+        mongo_client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=5000)
+        db = mongo_client["telegram_subscription_bot"]
         users_col = db["users"]
         users_col.create_index("user_id", unique=True)
         users_col.create_index([("status", 1), ("expiry_date", 1)])
@@ -70,17 +71,21 @@ background_tasks: set[asyncio.Task] = set()
 # --- Flask App for Render Health Check ---
 app = Flask(__name__)
 
+
 @app.route("/")
 def health_check():
     return "Bot is running!", 200
+
 
 def run_flask():
     port = int(os.environ.get("PORT", 10000))
     app.run(host="0.0.0.0", port=port, use_reloader=False)
 
+
 # --- Helper Functions ---
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
 
 def generate_upi_qr(amount: str, upi_id: str) -> io.BytesIO:
     upi_url = f"upi://pay?pa={upi_id}&pn=Subscription&am={amount}&cu=INR"
@@ -93,6 +98,7 @@ def generate_upi_qr(amount: str, upi_id: str) -> io.BytesIO:
     bio.seek(0)
     return bio
 
+
 def build_approval_message(expiry_str: str) -> str:
     return (
         f"🎉 <b>Payment Approved!</b>\n"
@@ -101,25 +107,30 @@ def build_approval_message(expiry_str: str) -> str:
         f"(No extra group, videos received in this bot)"
     )
 
+
 def approve_user_db(user_id: int) -> datetime | None:
-    """Only approves and increments total_payments if payment_status is 'pending'."""
+    """Atomically claims a pending payment once and extends expiry by 30 days."""
     now = utc_now()
     if users_col is None:
         return now + timedelta(days=30)
 
-    user = users_col.find_one({"user_id": user_id, "payment_status": "pending"})
-    if not user:
+    claimed = users_col.find_one_and_update(
+        {"user_id": user_id, "payment_status": "pending"},
+        {"$set": {"payment_status": "processing"}},
+        return_document=ReturnDocument.BEFORE,
+    )
+    if not claimed:
         return None
 
-    current_expiry = user.get("expiry_date")
+    current_expiry = claimed.get("expiry_date")
     if current_expiry and current_expiry.tzinfo is None:
         current_expiry = current_expiry.replace(tzinfo=timezone.utc)
 
     base = current_expiry if (current_expiry and current_expiry > now) else now
     new_expiry = base + timedelta(days=30)
 
-    result = users_col.update_one(
-        {"user_id": user_id, "payment_status": "pending"},
+    users_col.update_one(
+        {"user_id": user_id, "payment_status": "processing"},
         {
             "$set": {
                 "status": "active",
@@ -131,9 +142,8 @@ def approve_user_db(user_id: int) -> datetime | None:
             "$inc": {"total_payments": 1},
         },
     )
-    if result.modified_count == 0:
-        return None
     return new_expiry
+
 
 async def send_with_retry(coro_factory, max_retries: int = 2):
     for attempt in range(max_retries + 1):
@@ -143,6 +153,7 @@ async def send_with_retry(coro_factory, max_retries: int = 2):
             if attempt == max_retries:
                 raise
             await asyncio.sleep(float(e.retry_after) + 1.0)
+
 
 async def finalize_auto_approve(bot, user_id: int, admin_chat_id: int, admin_msg_id: int | None):
     new_expiry = approve_user_db(user_id)
@@ -177,6 +188,7 @@ async def finalize_auto_approve(bot, user_id: int, admin_chat_id: int, admin_msg
     except Exception as e:
         logger.error(f"Could not notify auto-approved user {user_id}: {e}")
 
+
 async def auto_approve_task(bot, user_id: int, admin_chat_id: int, admin_msg_id: int):
     try:
         await asyncio.sleep(AUTO_APPROVE_SECONDS)
@@ -185,6 +197,7 @@ async def auto_approve_task(bot, user_id: int, admin_chat_id: int, admin_msg_id:
         logger.info(f"Auto-approve timer cancelled for user {user_id} (handled by admin).")
     finally:
         pending_timers.pop(user_id, None)
+
 
 # --- Bot Handlers ---
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -228,6 +241,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             logger.error(f"Failed to send WELCOME_IMAGE_URL: {e}")
 
     await update.message.reply_text(caption, reply_markup=reply_markup, parse_mode="HTML")
+
 
 async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID:
@@ -292,6 +306,7 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
     await update.message.reply_text(stats_msg, parse_mode="HTML")
+
 
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -425,6 +440,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception as e:
             logger.error(f"Could not notify user {target_user_id}: {e}")
 
+
 async def handle_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if ADMIN_GROUP_ID and update.effective_chat.id == ADMIN_GROUP_ID:
         return
@@ -473,9 +489,7 @@ async def handle_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE):
         old_task.cancel()
 
     keyboard = [
-        [
-            InlineKeyboardButton("✅ Approve", callback_data=f"approve_{user.id}"),
-        ],
+        [InlineKeyboardButton("✅ Approve", callback_data=f"approve_{user.id}")],
         [
             InlineKeyboardButton("❌ Fake/Edited", callback_data=f"fake_{user.id}"),
             InlineKeyboardButton("❌ Old Screenshot", callback_data=f"old_{user.id}"),
@@ -521,32 +535,91 @@ async def handle_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parse_mode="HTML",
     )
 
+
+async def send_media_without_caption(bot, uid: int, message):
+    """Sends video/photo/document without caption; skips plain text messages."""
+    if message.video:
+        await send_with_retry(
+            lambda: bot.send_video(
+                chat_id=uid,
+                video=message.video.file_id,
+                supports_streaming=True,
+            )
+        )
+        return "sent"
+
+    if message.photo:
+        await send_with_retry(
+            lambda: bot.send_photo(
+                chat_id=uid,
+                photo=message.photo[-1].file_id,
+            )
+        )
+        return "sent"
+
+    if message.document:
+        await send_with_retry(
+            lambda: bot.send_document(
+                chat_id=uid,
+                document=message.document.file_id,
+            )
+        )
+        return "sent"
+
+    # Text-only messages are intentionally not broadcast so captions/text cannot leak
+    return "skipped"
+
+
 async def forward_admin_posts(update: Update, context: ContextTypes.DEFAULT_TYPE):
     expected_chat_id = ADMIN_GROUP_ID if ADMIN_GROUP_ID else ADMIN_ID
     if not expected_chat_id or update.effective_chat.id != expected_chat_id or users_col is None:
         return
 
     message = update.message
+    if message.text and not (message.video or message.photo or message.document):
+        return
+
     now = utc_now()
     active_users = list(users_col.find({"status": "active", "expiry_date": {"$gt": now}}))
     if not active_users:
         return
 
     async def broadcast_job():
+        sent_count = 0
+        failed_count = 0
         for user in active_users:
             uid = user["user_id"]
             try:
-                await send_with_retry(lambda u=uid: message.copy(chat_id=u))
+                status = await send_media_without_caption(context.bot, uid, message)
+                if status == "sent":
+                    sent_count += 1
                 await asyncio.sleep(BROADCAST_SLEEP_SECONDS)
             except Forbidden:
+                failed_count += 1
                 users_col.update_one({"user_id": uid}, {"$set": {"status": "blocked"}})
                 logger.info(f"Marked user {uid} as blocked after broadcast Forbidden.")
             except Exception as e:
+                failed_count += 1
                 logger.error(f"Failed to send post to {uid}: {e}")
+
+        if ADMIN_ID:
+            try:
+                await context.bot.send_message(
+                    chat_id=ADMIN_ID,
+                    text=(
+                        "📡 <b>Broadcast Complete (No Caption)</b>\n"
+                        f"✅ Sent: {sent_count}\n"
+                        f"❌ Failed/Blocked: {failed_count}"
+                    ),
+                    parse_mode="HTML",
+                )
+            except TelegramError:
+                pass
 
     task = asyncio.create_task(broadcast_job())
     background_tasks.add(task)
     task.add_done_callback(background_tasks.discard)
+
 
 async def process_pending_auto_approvals(application: Application):
     """Recovers auto-approvals after Render restarts/sleeps."""
@@ -570,6 +643,7 @@ async def process_pending_auto_approvals(application: Application):
         if task and not task.done():
             task.cancel()
         await finalize_auto_approve(application.bot, uid, ADMIN_ID, admin_msg_id)
+
 
 async def check_expirations(application: Application):
     if users_col is None:
@@ -631,6 +705,7 @@ async def check_expirations(application: Application):
         except Exception as e:
             logger.error(f"Reminder failed for {user_id}: {e}")
 
+
 # --- Main Async Function ---
 async def main():
     Thread(target=run_flask, daemon=True).start()
@@ -686,6 +761,9 @@ async def main():
         await application.updater.stop()
         await application.stop()
         await application.shutdown()
+        if mongo_client is not None:
+            mongo_client.close()
+
 
 if __name__ == "__main__":
     asyncio.run(main())
