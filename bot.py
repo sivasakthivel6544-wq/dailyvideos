@@ -1,4 +1,3 @@
-import os
 import io
 import html
 import logging
@@ -38,6 +37,7 @@ UPI_ID = os.getenv("UPI_ID", "yourupi@bank")
 NEW_UPI_ID = os.getenv("NEW_UPI_ID", "otherupi@bank")
 PLAN_AMOUNT = os.getenv("PLAN_AMOUNT", "199")
 WELCOME_IMAGE_URL = os.getenv("WELCOME_IMAGE_URL", "")
+PAYMENT_IMAGE_URL = os.getenv("PAYMENT_IMAGE_URL", "")
 REMINDER_IMAGE_URL = os.getenv("REMINDER_IMAGE_URL", "")
 
 BROADCAST_SLEEP_SECONDS = 0.04
@@ -281,6 +281,18 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             [InlineKeyboardButton("Other UPI Apps", callback_data="pay_other")],
         ]
         reply_markup = InlineKeyboardMarkup(keyboard)
+
+        if PAYMENT_IMAGE_URL:
+            try:
+                await query.message.reply_photo(
+                    photo=PAYMENT_IMAGE_URL,
+                    caption=caption,
+                    reply_markup=reply_markup,
+                )
+                return
+            except Exception as e:
+                logger.error(f"Failed to send PAYMENT_IMAGE_URL: {e}")
+
         await query.message.reply_text(caption, reply_markup=reply_markup)
 
     elif data.startswith("pay_"):
@@ -341,7 +353,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
             new_caption = f"❌ <b>REJECTED (Fake/Edited)</b>\nUser ID: <code>{target_user_id}</code>"
             user_msg = (
-                "❌ <b>This appears to be a fake or edited screenshot.</b>\n"
+                " appears to be a fake or edited screenshot.</b>\n"
                 "Please send a valid payment screenshot to activate your subscription."
             )
 
@@ -407,7 +419,7 @@ async def handle_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ],
         [
             InlineKeyboardButton("❌ Fake/Edited", callback_data=f"fake_{user.id}"),
-            InlineKeyboardButton("❌ Old Screenshot", callback_data=f"old_{user.id}"),
+            InlineKeyboardButton("data=f"old_{user.id}"),
         ],
     ]
     caption = (
