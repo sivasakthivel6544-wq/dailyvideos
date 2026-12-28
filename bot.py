@@ -12,7 +12,7 @@ from pymongo import MongoClient
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.error import RetryAfter, TelegramError
+from telegram.error import Forbidden, RetryAfter, TelegramError
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -42,7 +42,7 @@ PAYMENT_IMAGE_URL = os.getenv("PAYMENT_IMAGE_URL", "")
 REMINDER_IMAGE_URL = os.getenv("REMINDER_IMAGE_URL", "")
 
 BROADCAST_SLEEP_SECONDS = 0.04
-AUTO_APPROVE_SECONDS = 600  # 10 நிமிடங்கள் (10 * 60)
+AUTO_APPROVE_SECONDS = 600  # 10 minutes
 
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN environment variable is required.")
@@ -56,14 +56,16 @@ if MONGO_URI:
         users_col = db["users"]
         users_col.create_index("user_id", unique=True)
         users_col.create_index([("status", 1), ("expiry_date", 1)])
+        users_col.create_index([("payment_status", 1), ("pending_since", 1)])
         logger.info("MongoDB client initialized.")
     except Exception as e:
         logger.error(f"MongoDB connection error: {e}")
 else:
     logger.error("MONGO_URI is not set!")
 
-# ஆட்டோ-அப்ரூவல் டைமர்களைக் கண்காணிக்க
+# Track in-memory timers & background tasks
 pending_timers: dict[int, asyncio.Task] = {}
+background_tasks: set[asyncio.Task] = set()
 
 # --- Flask App for Render Health Check ---
 app = Flask(__name__)
@@ -125,6 +127,7 @@ def approve_user_db(user_id: int) -> datetime | None:
                 "reminded": False,
                 "payment_status": "approved",
             },
+            "$unset": {"pending_since": "", "admin_msg_id": ""},
             "$inc": {"total_payments": 1},
         },
     )
@@ -141,18 +144,14 @@ async def send_with_retry(coro_factory, max_retries: int = 2):
                 raise
             await asyncio.sleep(float(e.retry_after) + 1.0)
 
-async def auto_approve_task(bot, user_id: int, admin_chat_id: int, admin_msg_id: int):
-    """10 நிமிடத்திற்குள் அட்மின் அப்ரூவ்/ரிஜெக்ட் செய்யவில்லை என்றால் ஆட்டோமேட்டிக்காக அப்ரூவ் செய்யும்."""
-    try:
-        await asyncio.sleep(AUTO_APPROVE_SECONDS)
+async def finalize_auto_approve(bot, user_id: int, admin_chat_id: int, admin_msg_id: int | None):
+    new_expiry = approve_user_db(user_id)
+    if not new_expiry:
+        return
 
-        new_expiry = approve_user_db(user_id)
-        if not new_expiry:
-            return  # ஏற்கனவே அட்மின் பிராசஸ் செய்துவிட்டார்
+    expiry_str = new_expiry.strftime("%Y-%m-%d")
 
-        expiry_str = new_expiry.strftime("%Y-%m-%d")
-
-        # அட்மினுக்கு அனுப்பிய ஸ்கிரீன்ஷாட் கேப்ஷனை அப்டேட் செய்தல்
+    if admin_chat_id and admin_msg_id:
         new_caption = (
             f"🤖 <b>AUTO-APPROVED (10 Min Timeout)</b>\n"
             f"User ID: <code>{user_id}</code>\n"
@@ -168,13 +167,20 @@ async def auto_approve_task(bot, user_id: int, admin_chat_id: int, admin_msg_id:
         except TelegramError as e:
             logger.warning(f"Could not edit auto-approved caption for {user_id}: {e}")
 
-        # பயனருக்கு மெசேஜ் அனுப்புதல்
-        user_msg = build_approval_message(expiry_str)
-        try:
-            await bot.send_message(chat_id=user_id, text=user_msg, parse_mode="HTML")
-        except Exception as e:
-            logger.error(f"Could not notify auto-approved user {user_id}: {e}")
+    user_msg = build_approval_message(expiry_str)
+    try:
+        await bot.send_message(chat_id=user_id, text=user_msg, parse_mode="HTML")
+    except Forbidden:
+        if users_col is not None:
+            users_col.update_one({"user_id": user_id}, {"$set": {"status": "blocked"}})
+        logger.info(f"Marked user {user_id} as blocked during auto-approve notify.")
+    except Exception as e:
+        logger.error(f"Could not notify auto-approved user {user_id}: {e}")
 
+async def auto_approve_task(bot, user_id: int, admin_chat_id: int, admin_msg_id: int):
+    try:
+        await asyncio.sleep(AUTO_APPROVE_SECONDS)
+        await finalize_auto_approve(bot, user_id, admin_chat_id, admin_msg_id)
     except asyncio.CancelledError:
         logger.info(f"Auto-approve timer cancelled for user {user_id} (handled by admin).")
     finally:
@@ -187,7 +193,10 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             users_col.update_one(
                 {"user_id": user.id},
-                {"$setOnInsert": {"username": user.username, "status": "inactive"}},
+                {
+                    "$setOnInsert": {"username": user.username, "status": "inactive"},
+                    "$set": {"username": user.username},
+                },
                 upsert=True,
             )
         except Exception as e:
@@ -239,8 +248,8 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             {"status": "active", "expiry_date": {"$lte": now}},
         ]
     })
+    blocked_users = users_col.count_documents({"status": "blocked"})
 
-    # ஒவ்வொரு முறை கட்டணம் செலுத்தியவர்களின் எண்ணிக்கை
     payments_1 = users_col.count_documents({"total_payments": 1})
     payments_2 = users_col.count_documents({"total_payments": 2})
     payments_3 = users_col.count_documents({"total_payments": 3})
@@ -271,6 +280,7 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"👥 <b>Total Started Users:</b> {total_users}\n"
         f"✅ <b>Active Subscribers:</b> {active_users}\n"
         f"⏳ <b>Expired (Not Renewed):</b> {expired_users}\n"
+        f"🚫 <b>Blocked Users:</b> {blocked_users}\n"
         f"🧾 <b>Total Payments Approved:</b> {total_payments_count}\n"
         f"💰 <b>Total Revenue:</b> ₹{total_revenue:,}\n\n"
         "🔄 <b>சந்தா புதுப்பிப்பு விவரங்கள்:</b>\n"
@@ -336,7 +346,6 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         action, raw_id = data.split("_", 1)
         target_user_id = int(raw_id)
 
-        # அட்மின் பட்டனை அழுத்தியதால் ஆட்டோ-அப்ரூவல் டைமரை கேன்சல் செய்தல்
         existing_task = pending_timers.pop(target_user_id, None)
         if existing_task and not existing_task.done():
             existing_task.cancel()
@@ -368,7 +377,10 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if users_col is not None:
                 users_col.update_one(
                     {"user_id": target_user_id},
-                    {"$set": {"payment_status": "rejected"}},
+                    {
+                        "$set": {"payment_status": "rejected"},
+                        "$unset": {"pending_since": "", "admin_msg_id": ""},
+                    },
                 )
             new_caption = f"❌ <b>REJECTED (Fake/Edited)</b>\nUser ID: <code>{target_user_id}</code>"
             user_msg = (
@@ -380,7 +392,10 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if users_col is not None:
                 users_col.update_one(
                     {"user_id": target_user_id},
-                    {"$set": {"payment_status": "rejected"}},
+                    {
+                        "$set": {"payment_status": "rejected"},
+                        "$unset": {"pending_since": "", "admin_msg_id": ""},
+                    },
                 )
             new_caption = f"❌ <b>REJECTED (Old)</b>\nUser ID: <code>{target_user_id}</code>"
             user_msg = (
@@ -403,6 +418,10 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     reply_markup=reply_markup,
                     parse_mode="HTML",
                 )
+        except Forbidden:
+            if users_col is not None:
+                users_col.update_one({"user_id": target_user_id}, {"$set": {"status": "blocked"}})
+            logger.info(f"Marked user {target_user_id} as blocked during decision notify.")
         except Exception as e:
             logger.error(f"Could not notify user {target_user_id}: {e}")
 
@@ -416,7 +435,6 @@ async def handle_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     now = utc_now()
 
-    # ஏற்கனவே active அல்லது pending நிலையில் உள்ளதா என சரிபார்த்தல்
     if users_col is not None:
         existing_user = users_col.find_one({"user_id": user.id})
         if existing_user:
@@ -437,15 +455,19 @@ async def handle_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     photo = update.message.photo[-1].file_id
 
-    # டேட்டாபேஸில் pending எனப் பதிவு செய்தல்
     if users_col is not None:
         users_col.update_one(
             {"user_id": user.id},
-            {"$set": {"payment_status": "pending", "username": user.username}},
+            {
+                "$set": {
+                    "payment_status": "pending",
+                    "pending_since": now,
+                    "username": user.username,
+                }
+            },
             upsert=True,
         )
 
-    # முந்தைய டைமர் இருந்தால் கேன்சல் செய்தல்
     old_task = pending_timers.pop(user.id, None)
     if old_task and not old_task.done():
         old_task.cancel()
@@ -481,7 +503,12 @@ async def handle_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # 10 நிமிட ஆட்டோ-அப்ரூவல் டைமரை பேக்ரவுண்டில் தொடங்குதல்
+    if users_col is not None:
+        users_col.update_one(
+            {"user_id": user.id},
+            {"$set": {"admin_msg_id": sent_msg.message_id}},
+        )
+
     task = asyncio.create_task(
         auto_approve_task(context.bot, user.id, ADMIN_ID, sent_msg.message_id)
     )
@@ -509,19 +536,40 @@ async def forward_admin_posts(update: Update, context: ContextTypes.DEFAULT_TYPE
         for user in active_users:
             uid = user["user_id"]
             try:
-                if message.video:
-                    await send_with_retry(
-                        lambda u=uid: context.bot.send_video(
-                            chat_id=u, video=message.video.file_id
-                        )
-                    )
-                else:
-                    await send_with_retry(lambda u=uid: message.copy(chat_id=u))
+                await send_with_retry(lambda u=uid: message.copy(chat_id=u))
                 await asyncio.sleep(BROADCAST_SLEEP_SECONDS)
+            except Forbidden:
+                users_col.update_one({"user_id": uid}, {"$set": {"status": "blocked"}})
+                logger.info(f"Marked user {uid} as blocked after broadcast Forbidden.")
             except Exception as e:
                 logger.error(f"Failed to send post to {uid}: {e}")
 
-    asyncio.create_task(broadcast_job())
+    task = asyncio.create_task(broadcast_job())
+    background_tasks.add(task)
+    task.add_done_callback(background_tasks.discard)
+
+async def process_pending_auto_approvals(application: Application):
+    """Recovers auto-approvals after Render restarts/sleeps."""
+    if users_col is None:
+        return
+
+    cutoff = utc_now() - timedelta(seconds=AUTO_APPROVE_SECONDS)
+    stale_pending = list(
+        users_col.find(
+            {
+                "payment_status": "pending",
+                "pending_since": {"$lte": cutoff},
+            }
+        )
+    )
+
+    for doc in stale_pending:
+        uid = doc["user_id"]
+        admin_msg_id = doc.get("admin_msg_id")
+        task = pending_timers.pop(uid, None)
+        if task and not task.done():
+            task.cancel()
+        await finalize_auto_approve(application.bot, uid, ADMIN_ID, admin_msg_id)
 
 async def check_expirations(application: Application):
     if users_col is None:
@@ -577,6 +625,9 @@ async def check_expirations(application: Application):
                 )
             users_col.update_one({"user_id": user_id}, {"$set": {"reminded": True}})
             await asyncio.sleep(BROADCAST_SLEEP_SECONDS)
+        except Forbidden:
+            users_col.update_one({"user_id": user_id}, {"$set": {"status": "blocked"}})
+            logger.info(f"Marked user {user_id} as blocked during reminder.")
         except Exception as e:
             logger.error(f"Reminder failed for {user_id}: {e}")
 
@@ -607,10 +658,15 @@ async def main():
 
     scheduler = AsyncIOScheduler(timezone="UTC")
     scheduler.add_job(check_expirations, "interval", hours=12, args=[application])
+    scheduler.add_job(process_pending_auto_approvals, "interval", minutes=1, args=[application])
     scheduler.start()
 
     await application.initialize()
     await application.start()
+
+    # Recover any pending approvals that already passed 10 minutes while offline
+    await process_pending_auto_approvals(application)
+
     await application.updater.start_polling(
         allowed_updates=Update.ALL_TYPES,
         drop_pending_updates=True,
@@ -623,6 +679,8 @@ async def main():
         await stop_event.wait()
     finally:
         for task in pending_timers.values():
+            task.cancel()
+        for task in list(background_tasks):
             task.cancel()
         scheduler.shutdown(wait=False)
         await application.updater.stop()
